@@ -2,57 +2,55 @@
 
 # TopChoice
 
-**منصة تجارة إلكترونية عربية مبنية كـ microservices ومصمَّمة من الأساس لـ Google Cloud**
+**An Arabic e-commerce platform built as microservices and designed for Google Cloud from the ground up**
 
-عشر خدمات مستقلة · Saga موزّعة مع تعويض · واجهة Next.js بالعربية RTL · لوحة تحكم كاملة
+Ten independent services · Distributed Saga with compensation · Arabic RTL Next.js storefront · Complete admin dashboard
 
 </div>
 
 ---
 
-## 1. لمحة سريعة
+## 1. At a glance
 
 | | |
 |---|---|
-| **الخدمات** | 10 microservices بثلاث لغات — Java 21 · Node 22 · Python 3.12 |
-| **السحابة** | Google Cloud — GKE · Cloud SQL · Memorystore · Managed Kafka · Firestore |
-| **التخزين** | PostgreSQL · MongoDB · Redis · OpenSearch · Cloud Storage |
-| **الاتساق** | Saga بالتنسيق + Transactional Outbox + مفاتيح تعطيل التكرار |
-| **الاختبارات** | 271 اختبار وحدة · 9 اختبارات تزاحم على PostgreSQL حقيقي · 40 حالة على المتجر · 28 على لوحة التحكم |
-| **التشغيل المحلي** | `make up` — عشرون حاوية، بلا تسطيب Java أو Python على جهازك |
+| **Services** | 10 microservices in three languages — Java 21 · Node 22 · Python 3.12 |
+| **Cloud** | Google Cloud — GKE · Cloud SQL · Memorystore · Managed Kafka · Firestore |
+| **Storage** | PostgreSQL · MongoDB · Redis · OpenSearch · Cloud Storage |
+| **Consistency** | Orchestrated Saga + Transactional Outbox + idempotency keys |
+| **Tests** | 271 unit tests · 9 contention tests on real PostgreSQL · 40 storefront cases · 28 admin-dashboard cases |
+| **Local development** | `make up` — twenty containers, no Java or Python installed on your machine |
 
 ```bash
 make up && make seed
 ```
 
-ثم <http://localhost:3000>.
+Then open <http://localhost:3000>.
 
 ---
 
-## 2. معمارية النظام
+## 2. System architecture
 
-الطلب يدخل من الحافة، يمرّ بـ BFF واحد يجمّع ما تحتاجه الصفحة، وينتهي عند خدمة
-تملك بياناتها وحدها. لا خدمة تقرأ قاعدة بيانات خدمة أخرى — التواصل إمّا نداء
-متزامن عبر البوابة أو حدث غير متزامن عبر Kafka.
+A request enters at the edge, passes through a single BFF that assembles what the page needs, and ends at the service that solely owns its data. No service reads another service's database — communication is either a synchronous call through the gateway or an asynchronous event over Kafka.
 
 ```mermaid
 flowchart TB
-    subgraph client["العميل"]
-        BR["متصفح / تطبيق"]
+    subgraph client["Client"]
+        BR["Browser / app"]
     end
 
-    subgraph edge["الحافة — Google Cloud"]
+    subgraph edge["Edge — Google Cloud"]
         DNS["Cloud DNS"]
         LB["Global External<br/>Application LB"]
         CDN["Cloud CDN"]
         ARMOR["Cloud Armor<br/>WAF + DDoS"]
     end
 
-    subgraph gke["GKE — عنقود إقليمي خاص"]
+    subgraph gke["GKE — private regional cluster"]
         WEB["web<br/>Next.js 15 SSR"]
         GW["api-gateway<br/>Node · Fastify · BFF"]
 
-        subgraph svc["خدمات المجال"]
+        subgraph svc["Domain services"]
             IDN["identity"]
             CAT["catalog"]
             INV["inventory"]
@@ -65,21 +63,21 @@ flowchart TB
         end
     end
 
-    subgraph data["طبقة البيانات"]
-        SQL["Cloud SQL<br/>PostgreSQL · HA إقليمي"]
-        MONGO["MongoDB Atlas<br/>عبر PSC"]
+    subgraph data["Data layer"]
+        SQL["Cloud SQL<br/>PostgreSQL · regional HA"]
+        MONGO["MongoDB Atlas<br/>via PSC"]
         REDIS["Memorystore<br/>Redis Cluster"]
-        OS["OpenSearch<br/>StatefulSet على GKE"]
-        FS["Firestore<br/>جلسات · idempotency"]
-        GCS["Cloud Storage<br/>وسائط"]
+        OS["OpenSearch<br/>StatefulSet on GKE"]
+        FS["Firestore<br/>sessions · idempotency"]
+        GCS["Cloud Storage<br/>media"]
     end
 
-    subgraph async["الأحداث"]
+    subgraph async["Events"]
         KAFKA["Managed Service<br/>for Apache Kafka"]
         PS["Pub/Sub"]
     end
 
-    subgraph ai["الذكاء"]
+    subgraph ai["AI"]
         RETAIL["Vertex AI Search<br/>for commerce"]
     end
 
@@ -116,16 +114,14 @@ flowchart TB
     class SQL,MONGO,REDIS,OS,FS,GCS store
 ```
 
-### مسار إنشاء الطلب — Saga بالتنسيق
+### Order creation path — orchestrated Saga
 
-المشكلة: إنشاء طلب يمسّ ثلاث قواعد بيانات في ثلاث خدمات. المعاملة الموزّعة (2PC)
-تقفل الموارد عبر الشبكة وتجعل عطل خدمة واحدة عطلًا للكل. البديل المتبنّى هنا:
-كل خطوة معاملة محلية، و`order-service` ينسّق ويعوّض عند الفشل.
+The problem: creating an order touches three databases across three services. Distributed transactions (2PC) lock resources across the network and turn one service's failure into everyone's failure. The alternative adopted here: every step is a local transaction, and `order-service` coordinates and compensates on failure.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as العميل
+    participant C as Customer
     participant G as api-gateway
     participant O as order-service
     participant K as Kafka
@@ -134,61 +130,58 @@ sequenceDiagram
     participant N as notification
 
     C->>G: POST /orders + Idempotency-Key
-    G->>O: إنشاء الطلب
-    Note over O: معاملة واحدة:<br/>حفظ الطلب PENDING<br/>+ صف في outbox
-    O-->>C: 202 — رقم الطلب
+    G->>O: Create order
+    Note over O: Single transaction:<br/>persist PENDING order<br/>+ outbox row
+    O-->>C: 202 — order number
 
     O->>K: order.created
-    K->>I: احجز المخزون
-    alt المخزون متاح
+    K->>I: Reserve stock
+    alt Stock available
         I->>K: inventory.reserved
-        K->>O: ← الحالة AWAITING_PAYMENT
+        K->>O: ← state AWAITING_PAYMENT
         O->>K: payment.requested
-        K->>P: نفّذ التحصيل
-        alt نجح الدفع
+        K->>P: Capture payment
+        alt Payment succeeded
             P->>K: payment.captured
-            K->>O: ← الحالة CONFIRMED
+            K->>O: ← state CONFIRMED
             O->>K: notification.command
-            K->>N: أرسل تأكيد الطلب
-        else فشل الدفع
+            K->>N: Send order confirmation
+        else Payment failed
             P->>K: payment.failed
-            K->>O: تعويض
+            K->>O: Compensate
             O->>K: inventory.release
-            K->>I: حرّر الكمية المحجوزة
-            Note over O: الحالة CANCELLED
+            K->>I: Release held quantity
+            Note over O: State CANCELLED
         end
-    else لا يوجد مخزون
+    else Out of stock
         I->>K: inventory.rejected
-        K->>O: الحالة CANCELLED
+        K->>O: State CANCELLED
     end
 ```
 
-**ثلاث آليات تحمي هذا المسار:**
+**Three mechanisms protect this path:**
 
-| الآلية | المشكلة التي تحلّها |
+| Mechanism | The problem it solves |
 |---|---|
-| **Transactional Outbox** | الحفظ في قاعدة البيانات ونشر الحدث لا يمكن أن يكونا معاملة واحدة. نكتب الحدث في جدول `outbox` داخل نفس معاملة الطلب، ثم يقرأه relay وينشره. إمّا يحدث الاثنان أو لا شيء. |
-| **`processed_events`** | Kafka يضمن التسليم مرة واحدة على الأقل، أي أن التكرار وارد. كل مستهلك يسجّل `(event_id, consumer)` بمفتاح فريد، فالحدث المكرر يُتجاهل بلا أثر. |
-| **`Idempotency-Key`** | ضغطة مزدوجة على «ادفع» أو إعادة محاولة من الشبكة يجب ألّا تنتج طلبين. المفتاح مخزَّن ومربوط بالطلب الناتج. |
+| **Transactional Outbox** | Writing to the database and publishing the event cannot be one transaction. We write the event to an `outbox` table inside the same order transaction, then a relay reads and publishes it. Either both happen or neither does. |
+| **`processed_events`** | Kafka guarantees at-least-once delivery, so duplicates are inevitable. Every consumer records `(event_id, consumer)` with a unique key, so a duplicate event is ignored with no effect. |
+| **`Idempotency-Key`** | A double-click on "Pay" or a network retry must not produce two orders. The key is stored and linked to the resulting order. |
 
 ---
 
-## 3. معمارية قواعد البيانات
+## 3. Database architecture
 
-القاعدة الحاكمة: **قاعدة بيانات لكل خدمة**. لا مفاتيح أجنبية عبر الحدود — العلاقة
-بين خدمة وأخرى تُمثَّل بمعرّف مجرّد يُحلّ عبر API أو حدث. الثمن أن بعض البيانات
-تُكرَّر (اسم المنتج وسعره داخل `order_items`)، والمكسب أن تغيير سعر في الكتالوج لا
-يغيّر فاتورة صدرت الشهر الماضي.
+The governing rule: **one database per service**. No cross-boundary foreign keys — the relationship between one service and another is represented by an abstract ID resolved via API or event. The price is that some data is duplicated (product title and price inside `order_items`); the payoff is that changing a price in the catalog does not alter an invoice issued last month.
 
 ```mermaid
 erDiagram
-    USERS ||--o{ USER_ROLES : "له"
-    USERS ||--o{ ADDRESSES : "يملك"
-    USERS ||--o{ REFRESH_TOKENS : "يصدر"
+    USERS ||--o{ USER_ROLES : "has"
+    USERS ||--o{ ADDRESSES : "owns"
+    USERS ||--o{ REFRESH_TOKENS : "issues"
 
     USERS {
         uuid id PK
-        citext email UK "غير حسّاس لحالة الأحرف"
+        citext email UK "case-insensitive"
         varchar phone UK
         text password_hash "BCrypt"
         varchar full_name
@@ -210,29 +203,29 @@ erDiagram
     REFRESH_TOKENS {
         uuid id PK
         uuid user_id FK
-        varchar token_hash UK "SHA-256 — لا نخزّن التوكن"
-        uuid family_id "لكشف إعادة الاستخدام"
+        varchar token_hash UK "SHA-256 — we never store the token"
+        uuid family_id "for reuse detection"
         timestamptz revoked_at
     }
 
-    ORDERS ||--|{ ORDER_ITEMS : "يحوي"
+    ORDERS ||--|{ ORDER_ITEMS : "contains"
     ORDERS {
         uuid id PK
         varchar order_number UK
-        uuid user_id "لا FK — حدّ خدمة"
-        varchar status "آلة حالات"
-        bigint subtotal_minor "قروش لا كسور عشرية"
+        uuid user_id "no FK — service boundary"
+        varchar status "state machine"
+        bigint subtotal_minor "piasters, not decimals"
         bigint tax_minor
         bigint total_minor
-        jsonb shipping_address "لقطة وقت الطلب"
+        jsonb shipping_address "snapshot at order time"
         uuid payment_id
-        bigint version "قفل متفائل"
+        bigint version "optimistic lock"
     }
     ORDER_ITEMS {
         uuid id PK
         uuid order_id FK
-        varchar sku "لا FK — حدّ خدمة"
-        varchar title "لقطة: لا تتأثر بتغيّر الكتالوج"
+        varchar sku "no FK — service boundary"
+        varchar title "snapshot: unaffected by catalog changes"
         bigint unit_price_minor
         integer quantity
     }
@@ -243,7 +236,7 @@ erDiagram
         varchar topic
         jsonb payload
         integer attempts
-        timestamptz published_at "NULL = لم يُنشر"
+        timestamptz published_at "NULL = not published"
     }
     IDEMPOTENCY_KEYS {
         varchar key PK
@@ -251,14 +244,14 @@ erDiagram
         uuid order_id
     }
 
-    PAYMENTS ||--o{ REFUNDS : "يُسترد عبر"
-    PAYMENTS ||--o{ PAYMENT_AUDIT : "يسجّل"
+    PAYMENTS ||--o{ REFUNDS : "refunded through"
+    PAYMENTS ||--o{ PAYMENT_AUDIT : "records"
     PAYMENTS {
         uuid id PK
-        uuid order_id UK "واحد لواحد مع الطلب"
+        uuid order_id UK "one-to-one with order"
         bigint amount_minor
         varchar status "REQUIRES_AUTH → CAPTURED"
-        varchar provider_ref "مرجع البوابة"
+        varchar provider_ref "gateway reference"
     }
     REFUNDS {
         uuid id PK
@@ -274,13 +267,13 @@ erDiagram
         timestamptz created_at
     }
 
-    STOCK_ITEMS ||--o{ RESERVATIONS : "يُحجز منه"
+    STOCK_ITEMS ||--o{ RESERVATIONS : "reserved from"
     STOCK_ITEMS {
         varchar sku PK
         varchar warehouse_id
         integer on_hand "CHECK >= 0"
         integer reserved "CHECK >= 0"
-        bigint version "قفل متفائل"
+        bigint version "optimistic lock"
     }
     RESERVATIONS {
         uuid id PK
@@ -288,77 +281,77 @@ erDiagram
         varchar sku FK
         integer quantity
         varchar status "HELD | COMMITTED | RELEASED"
-        timestamptz expires_at "حجز منتهٍ يُحرَّر تلقائيًا"
+        timestamptz expires_at "expired holds are auto-released"
     }
 
     PROCESSED_EVENTS {
-        uuid event_id PK "مع consumer"
+        uuid event_id PK "with consumer"
         varchar consumer PK
         timestamptz processed_at
     }
 ```
 
-> `PROCESSED_EVENTS` ليس جدولًا واحدًا — نسخة منه في كل خدمة مستهلِكة
-> (order · payment · inventory)، لأن تعطيل التكرار مسؤولية المستهلك لا المنتج.
+> `PROCESSED_EVENTS` is not a single table — there is a copy in every consuming service
+> (order · payment · inventory), because duplicate suppression is the consumer's responsibility, not the producer's.
 
-### توزيع المخازن ولماذا
+### Store distribution and why
 
-| المخزن | الخدمة | ما فيه | لماذا هذا المخزن تحديدًا |
+| Store | Service | What it holds | Why this store specifically |
 |---|---|---|---|
-| **Cloud SQL** PostgreSQL | identity · order · payment · inventory | المستخدمون، الطلبات، المدفوعات، المخزون | مال ومخزون: نحتاج ACID، قفل صفوف تحت التزاحم، وتدقيقًا محاسبيًا. لا بديل. |
-| **MongoDB Atlas** | catalog | مستندات المنتجات والأقسام | كل قسم له مواصفات مختلفة تمامًا: مقاس الحذاء ليس دقّة الكاميرا. مخطط صارم هنا يعني عشرات الأعمدة الفارغة أو جدول EAV. |
-| **Memorystore** Redis | cart · gateway · recommendation | السلة، الكاش، حدود المعدّل | السلة بيانات عابرة عالية التردد. فقدانها مزعج لا كارثي، وثمن جعلها معاملاتية أعلى من قيمتها. |
-| **OpenSearch** | search | فهرس المنتجات | بحث عربي بتحليل صرفي، facets، وترتيب بالصلة. PostgreSQL يقدر على `LIKE` لا على هذا. |
-| **Firestore** | gateway | الجلسات ومفاتيح التكرار | مفتاح/قيمة مع TTL أصلي وقياس تلقائي. كان DynamoDB على AWS. |
-| **Cloud Storage** | catalog | صور المنتجات | كائنات كبيرة خلف CDN. |
+| **Cloud SQL** PostgreSQL | identity · order · payment · inventory | Users, orders, payments, inventory | Money and inventory: we need ACID, row locks under contention, and an accounting audit trail. No substitute. |
+| **MongoDB Atlas** | catalog | Product and category documents | Every category has a completely different shape: a shoe size is not a camera resolution. A rigid schema here means dozens of empty columns or an EAV table. |
+| **Memorystore** Redis | cart · gateway · recommendation | Cart, cache, rate limits | The cart is high-frequency ephemeral data. Losing it is annoying, not catastrophic, and making it transactional costs more than it is worth. |
+| **OpenSearch** | search | Product index | Arabic search with morphological analysis, facets, and relevance ranking. PostgreSQL can do `LIKE`, not this. |
+| **Firestore** | gateway | Sessions and idempotency keys | Key/value with native TTL and automatic scaling. It was DynamoDB on AWS. |
+| **Cloud Storage** | catalog | Product images | Large objects behind a CDN. |
 
-### شكل مستند المنتج
+### Product document shape
 
 ```jsonc
 {
   "sku": "TC-APL-IP15-128-BLK",
   "slug": "apple-iphone-15-128gb-black",
-  "title":       { "ar": "آيفون ١٥", "en": "iPhone 15" },  // نص متعدد اللغات
-  "description": { "ar": "…",        "en": "…" },
+  "title":       { "ar": "…", "en": "iPhone 15" },          // multilingual text
+  "description": { "ar": "…", "en": "…" },
   "brand":       { "id": "apple", "name": "Apple" },
   "categoryPath": ["electronics", "mobiles", "smartphones"],
   "price":  { "currency": "EGP", "amountMinor": 4499900, "wasMinor": 5299900 },
   "images": ["https://…"],
-  "attributes": { "storage": "128GB", "color": "أسود" },    // مخطط حرّ لكل قسم
+  "attributes": { "storage": "128GB", "color": "Black" },   // free-form schema per category
   "variants":   [{ "sku": "…", "attributes": { … } }],
   "rating": { "average": 4.6, "count": 1284 },
   "tags": ["express", "bestseller"],
-  "status": "ACTIVE",                                        // الأرشفة لا الحذف
+  "status": "ACTIVE",                                        // archive, don't delete
   "version": 7
 }
 ```
 
-### قاعدة المال
+### The money rule
 
-كل المبالغ `BIGINT` بالوحدة الصغرى (قرش)، لا `FLOAT` ولا `DOUBLE` في أي مكان.
-`0.1 + 0.2 ≠ 0.3` في الفاصلة العائمة، وفرق مليم واحد في مليون طلب فضيحة محاسبية.
-التحويل يحدث مرة واحدة عند حدود العرض: المشرف يُدخل `1250.50` فنخزّن `125050`.
+All amounts are `BIGINT` in minor units (piasters), never `FLOAT` or `DOUBLE` anywhere.
+`0.1 + 0.2 ≠ 0.3` in floating point, and a one-millieme difference across a million orders is an accounting scandal.
+Conversion happens once at the presentation boundary: the admin enters `1250.50`, we store `125050`.
 
 ---
 
-## 4. الخدمات
+## 4. Services
 
-| # | الخدمة | اللغة | المخزن | المسؤولية |
+| # | Service | Language | Store | Responsibility |
 |---|---|---|---|---|
-| 1 | `api-gateway` | Node · Fastify | Redis | BFF، توجيه، JWT، حدّ المعدّل، كاش الاستجابات |
-| 2 | `identity-service` | Java · Spring Boot | PostgreSQL | تسجيل، دخول، تدوير refresh، العناوين |
-| 3 | `catalog-service` | Java · Spring Boot | MongoDB | المنتجات، الأقسام، العلامات، الأسعار |
-| 4 | `inventory-service` | Java · Spring Boot | PostgreSQL | المخزون، الحجز والإفراج |
-| 5 | `order-service` | Java · Spring Boot | PostgreSQL | الطلبات + **منسّق الـ Saga** + Outbox |
-| 6 | `payment-service` | Java · Spring Boot | PostgreSQL | التفويض، التحصيل، الاسترداد |
-| 7 | `cart-service` | Node · Fastify | Redis | السلة (زائر + مستخدم) ودمجها عند الدخول |
-| 8 | `notification-service` | Node | Pub/Sub | إيميل / SMS / Web-Push من أحداث Kafka |
-| 9 | `search-service` | Python · FastAPI | OpenSearch | بحث، فلاتر، facets، إكمال تلقائي |
-| 10 | `recommendation-service` | Python · FastAPI | Vertex AI + Redis | «مقترح لك» و«اشتُري معه» |
+| 1 | `api-gateway` | Node · Fastify | Redis | BFF, routing, JWT, rate limiting, response caching |
+| 2 | `identity-service` | Java · Spring Boot | PostgreSQL | Registration, login, refresh rotation, addresses |
+| 3 | `catalog-service` | Java · Spring Boot | MongoDB | Products, categories, brands, pricing |
+| 4 | `inventory-service` | Java · Spring Boot | PostgreSQL | Stock, reservation and release |
+| 5 | `order-service` | Java · Spring Boot | PostgreSQL | Orders + **Saga orchestrator** + Outbox |
+| 6 | `payment-service` | Java · Spring Boot | PostgreSQL | Authorization, capture, refunds |
+| 7 | `cart-service` | Node · Fastify | Redis | Cart (guest + user) and merge on login |
+| 8 | `notification-service` | Node | Pub/Sub | Email / SMS / Web-Push from Kafka events |
+| 9 | `search-service` | Python · FastAPI | OpenSearch | Search, filters, facets, autocomplete |
+| 10 | `recommendation-service` | Python · FastAPI | Vertex AI + Redis | "Recommended for you" and "Bought together" |
 
-### مواضيع Kafka
+### Kafka topics
 
-| الموضوع | المنتِج | المستهلكون |
+| Topic | Producer | Consumers |
 |---|---|---|
 | `order.events.v1` | order | inventory · payment |
 | `inventory.events.v1` | inventory | order |
@@ -368,22 +361,22 @@ erDiagram
 
 ---
 
-## 5. البنية التحتية على Google Cloud
+## 5. Infrastructure on Google Cloud
 
 ```mermaid
 flowchart LR
     subgraph vpc["VPC — me-central1"]
-        subgraph sub["Subnetwork + نطاقات ثانوية"]
-            NODES["GKE Nodes<br/>خاصة بلا IP عام"]
-            PODS["نطاق الـ Pods"]
-            SVCS["نطاق الـ Services"]
+        subgraph sub["Subnetwork + secondary ranges"]
+            NODES["GKE nodes<br/>private, no public IP"]
+            PODS["Pod range"]
+            SVCS["Service range"]
         end
         NAT["Cloud NAT<br/>+ Cloud Router"]
         PSA["Private Service Access"]
         PSC["Private Service Connect"]
     end
 
-    subgraph managed["خدمات مُدارة"]
+    subgraph managed["Managed services"]
         CSQL["Cloud SQL"]
         MEM["Memorystore"]
         MK["Managed Kafka"]
@@ -392,7 +385,7 @@ flowchart LR
 
     ATLAS["MongoDB Atlas"]
 
-    subgraph platform["منصّة"]
+    subgraph platform["Platform"]
         AR["Artifact Registry"]
         SM["Secret Manager"]
         KMS["Cloud KMS"]
@@ -404,7 +397,7 @@ flowchart LR
     NODES --> PSC --> ATLAS
     NODES --> FSTORE
     NODES -.->|Workload Identity| SM & KMS
-    AR -->|صور| NODES
+    AR -->|images| NODES
     NODES --> LOG
 
     classDef net fill:#0c4a54,stroke:#07333b,color:#fff
@@ -415,110 +408,108 @@ flowchart LR
     class AR,SM,KMS,LOG plat
 ```
 
-**بلا مفاتيح ثابتة في أي مكان.** الـ Pods تتوثّق بـ **Workload Identity**، وخط
-النشر في GitHub Actions يتوثّق بـ **Workload Identity Federation** — لا ملف JSON
-لحساب خدمة يُخزَّن كسرّ في المستودع.
+**No static keys anywhere.** Pods authenticate with **Workload Identity**, and the GitHub Actions deployment pipeline authenticates with **Workload Identity Federation** — no service-account JSON file stored as a repository secret.
 
-| الفئة | الخدمة |
+| Category | Service |
 |---|---|
-| التنسيق | GKE إقليمي خاص · Node auto-provisioning · HPA · KEDA |
-| قواعد البيانات | Cloud SQL PostgreSQL (HA + PITR) · MongoDB Atlas · Memorystore Redis Cluster · Firestore |
-| الأحداث | Managed Service for Apache Kafka · Pub/Sub |
-| الحافة | Global External ALB · Cloud CDN · Cloud Armor · Cloud DNS · Certificate Manager |
-| المنصّة | Artifact Registry · Secret Manager · Cloud KMS · Cloud Storage |
-| الذكاء | Vertex AI Search for commerce |
-| المراقبة | Cloud Logging · Managed Service for Prometheus (مقاييس Micrometer + PodMonitoring + قواعد تنبيه) |
+| Orchestration | Private regional GKE · Node auto-provisioning · HPA · KEDA |
+| Databases | Cloud SQL PostgreSQL (HA + PITR) · MongoDB Atlas · Memorystore Redis Cluster · Firestore |
+| Events | Managed Service for Apache Kafka · Pub/Sub |
+| Edge | Global External ALB · Cloud CDN · Cloud Armor · Cloud DNS · Certificate Manager |
+| Platform | Artifact Registry · Secret Manager · Cloud KMS · Cloud Storage |
+| AI | Vertex AI Search for commerce |
+| Observability | Cloud Logging · Managed Service for Prometheus (Micrometer metrics + PodMonitoring + alerting rules) |
 
-> **صراحةً:** لا تملك Google Cloud خدمة OpenSearch مُدارة ولا خدمة بريد أصلية.
-> نشغّل OpenSearch كـ StatefulSet على GKE، ونستخدم SendGrid للبريد. التفاصيل
-> وكلفة هذا القرار في [docs/02-gcp-services.md](docs/02-gcp-services.md).
+> **To be candid:** Google Cloud has no managed OpenSearch service and no native email service.
+> We run OpenSearch as a StatefulSet on GKE and use SendGrid for email. The details
+> and the cost of this decision are in [docs/02-gcp-services.md](docs/02-gcp-services.md).
 
 ---
 
-## 6. التشغيل المحلي
+## 6. Local development
 
-المتطلبات: Docker و Docker Compose فقط. لا Java ولا Maven ولا Python على جهازك —
-كل بناء يحدث داخل حاوية.
+Requirements: Docker and Docker Compose only. No Java, Maven, or Python on your machine —
+every build happens inside a container.
 
 ```bash
-make up      # عشرون حاوية: قواعد البيانات + Kafka + OpenSearch + المحاكيات + الخدمات
-make seed    # بيانات تجريبية
-make smoke        # 40 حالة تكامل على المتجر
-make admin-test   # 28 حالة تكامل على لوحة التحكم
-make test         # اختبارات الوحدة لكل الخدمات + فحص البنية
-make integration  # تزاحم المخزون على PostgreSQL حقيقي
-make down    # إيقاف
+make up      # twenty containers: databases + Kafka + OpenSearch + mocks + services
+make seed    # sample data
+make smoke        # 40 integration cases on the storefront
+make admin-test   # 28 integration cases on the admin dashboard
+make test         # unit tests for all services + architecture checks
+make integration  # inventory contention on real PostgreSQL
+make down    # stop
 ```
 
-| الواجهة | الرابط |
+| Interface | URL |
 |---|---|
-| المتجر | <http://localhost:3000> |
-| لوحة التحكم | <http://localhost:3000/admin> |
+| Storefront | <http://localhost:3000> |
+| Admin dashboard | <http://localhost:3000/admin> |
 | API Gateway | <http://localhost:8080> |
 | OpenSearch Dashboards | <http://localhost:5601> |
 | Kafka UI | <http://localhost:8090> |
-| Mailpit (اختبار البريد) | <http://localhost:8025> |
+| Mailpit (email testing) | <http://localhost:8025> |
 
-| الحساب | البريد | كلمة المرور |
+| Account | Email | Password |
 |---|---|---|
-| عميل | `demo@topchoice.local` | `Passw0rd!` |
-| مشرف | `admin@topchoice.local` | `Admin@123` |
+| Customer | `demo@topchoice.local` | `Passw0rd!` |
+| Admin | `admin@topchoice.local` | `Admin@123` |
 
-### اختبارات الوحدة
+### Unit tests
 
-106 اختبارًا على منطق المجال، بلا حاويات ولا قاعدة بيانات — تعمل في ثوانٍ:
+271 tests on domain logic, with no containers or database — they run in seconds:
 
-| الخدمة | ما تحرسه |
+| Service | What it guards |
 |---|---|
-| `order-service` | آلة حالات الطلب: الحالات النهائية ماصّة، لا رجوع للخلف، `CONFIRMED → DELIVERED` مرفوض، وكل حالة قبل الشحن تجد طريقًا للإلغاء. وحساب المال: الضريبة بعد الخصم، الخصم محكوم بقيمة السلة، ولا كسور عائمة |
-| `inventory-service` | ثابت `available = onHand − reserved` عبر دورة حياة كاملة، ورفض الحجز فوق المتاح، والإفراج المكرر لا يجعل المحجوز سالبًا |
-| `identity-service` | رفض المفاتيح المعروفة رغم طولها الكافي، وعدم تغيّر لحظة سحب التوكن عند التكرار |
-| `payment-service` | التحصيل بلا مرجع يحافظ على مرجع التفويض، وإعادة التفويض تمحو رمز الفشل السابق |
-| `catalog-service` | نسبة الخصم تُحسب من السعر القديم، والتقريب لا البتر — والحالات نفسها مُختبَرة في نسخة TypeScript لضمان تطابق الرقمين |
-| `api-gateway` | حجب المسارات الإدارية عند الحافة: 40 حالة ترميز مختلفة لنفس الكلمة (مئوي، مزدوج، معاملات مصفوفة، تجاوز مسار) بعد ثغرة سمحت بوصول إداري كامل بلا مصادقة |
-| `cart-service` | الدمج عند تسجيل الدخول يأخذ الأكبر لا المجموع — الجمع يعطي العميل ضعف ما أراد حين يضيف نفس المنتج على جهازين |
-| `notification-service` | الهروب من HTML في كل حقل يتحكم فيه المستخدم أو شركة الشحن: القالب لا يمرّ بأي تنظيف آخر قبل الإرسال |
-| `search-service` | ترقيم الصفحات يقرّب لأعلى (21 نتيجة = صفحتان)، ونطاقات السعر متلاصقة بلا فجوات، والتجميع على الحقل المُعرَّف في الخريطة |
-| `recommendation-service` | المحرك الاحتياطي: استبعاد ما شُوهد، بلا تكرار، وسقوط Redis يُفرغ القسم ولا يُسقط الصفحة |
-| `frontend` | القسمة على 100 تحدث عند العرض فقط، وكاش المُنسِّقات لا يخلط بين نسخة بعملة وأخرى بدونها. واختيار إشارة البطاقة: واحدة فقط بترتيب أولوية ثابت، والإلحاح أقلية وإلا فقد اللون معناه |
+| `order-service` | Order state machine: terminal states absorb, no going backwards, `CONFIRMED → DELIVERED` is rejected, and every pre-shipment state has a path to cancellation. Money math: tax after discount, discount capped by cart value, and no floating-point fractions |
+| `inventory-service` | The invariant `available = onHand − reserved` across a full lifecycle, rejecting reservations above availability, and duplicate releases never driving reserved negative |
+| `identity-service` | Rejecting well-known keys despite sufficient length, and the token revocation timestamp staying unchanged on repetition |
+| `payment-service` | Capturing without a reference preserves the authorization reference, and re-authorization clears the previous failure code |
+| `catalog-service` | The discount percentage is computed from the old price and rounded, not truncated — the same cases are tested in the TypeScript version to guarantee both numbers match |
+| `api-gateway` | Blocking admin routes at the edge: 40 different encodings of the same word (percent, double, array parameters, path traversal) after a vulnerability allowed full admin access without authentication |
+| `cart-service` | Merging at login takes the maximum, not the sum — summing gives the customer double what they wanted when they add the same product on two devices |
+| `notification-service` | HTML escaping in every field controlled by the user or the shipping company: the template passes through no other sanitization before sending |
+| `search-service` | Pagination rounds up (21 results = two pages), price ranges are contiguous with no gaps, and aggregation is on the field defined in the mapping |
+| `recommendation-service` | The fallback engine: excludes seen items, no duplicates, and a Redis outage empties the section rather than dropping the page |
+| `frontend` | Division by 100 happens only at render time, and the formatter cache does not conflate a version with currency and one without it. Card badge selection: only one, in a fixed priority order, and urgency is a minority — otherwise the color loses its meaning |
 
-### اختبارات التكامل
+### Integration tests
 
-اختبارات الوحدة تفحص المنطق في الذاكرة؛ بعض أخطر السلوك لا يعيش هناك أصلًا.
-`make integration` يشغّل تسعة اختبارات على PostgreSQL حقيقي:
+Unit tests check in-memory logic; some of the most dangerous behavior does not live there at all.
+`make integration` runs nine tests against real PostgreSQL:
 
-**البيع الزائد.** ثلاثون خيطًا تتسابق على عشرين قطعة بانطلاقة واحدة. منطق
-`StockItem.reserve` صحيح تمامًا في الذاكرة، لكن طلبين متزامنين يقرآن الصف نفسه
-قبل أن يكتب أحدهما فيرى كلاهما «متاح» ويحجزان معًا. ما يمنع ذلك هو
-`SELECT … FOR UPDATE` على مستوى المحرّك — سلوك لا وجود له في قاعدة داخل الذاكرة.
+**Overselling.** Thirty threads race for twenty units from a single starting gun. The
+`StockItem.reserve` logic is perfectly correct in memory, but two concurrent requests read the
+same row before either writes, so both see "available" and reserve together. What prevents this is
+`SELECT … FOR UPDATE` at the engine level — behavior that does not exist in an in-memory database.
 
-**قيود المخطّط.** `CHECK (on_hand >= 0)` تعيش في قاعدة البيانات لا في الكود،
-وهي الشبكة الأخيرة لو تسرّب مسار كتابة يلتفّ على منطق المجال.
+**Schema constraints.** `CHECK (on_hand >= 0)` lives in the database, not the code,
+and is the last net if a write path bypasses domain logic.
 
-**الـ Outbox والقفل المتفائل.** ثماني «نسخ» تستقصي الطابور معًا فلا يُلتقط صف
-مرتين، والكتابة الضائعة على الطلب تُرفض بـ optimistic lock بدل أن تمحو تأكيد
-دفع وصل في اللحظة نفسها.
+**Outbox and optimistic locking.** Eight "instances" poll the queue together so no row
+is claimed twice, and a lost write to the order is rejected by optimistic lock instead of
+erasing a payment confirmation that arrived at the same moment.
 
-> **تحقّقنا أن الاختبارات ليست خضراء فارغة** بإزالة الآلية المفحوصة والتأكد من
-> الفشل. وهذا كشف عيبًا حقيقيًا في اختبار كتبناه: «لا تكرار في الـ outbox» كان
-> يمرّ حتى بعد إزالة `SKIP LOCKED`، لأن `FOR UPDATE` وحده يمنع التكرار أيضًا —
-> يحجب المستقصي الثاني حتى يُودِع الأول. ما يميّز `SKIP LOCKED` هو **عدم
-> الحجب** لا السلامة. أُعيد كتابة الاختبار: معاملة تمسك قفلًا مفتوحًا وأخرى
-> تستقصي، وتفشل بـ Timeout عند إزالة `SKIP LOCKED`.
+> **We verified the tests weren't vacuously green** by removing the mechanism under test and
+> confirming failure. This exposed a real flaw in a test we wrote: "no duplicates in the outbox"
+> passed even after removing `SKIP LOCKED`, because `FOR UPDATE` alone also prevents duplication —
+> it blocks the second poller until the first commits. What distinguishes `SKIP LOCKED` is
+> **not blocking**, not safety. The test was rewritten: one transaction holds an open lock while
+> another polls, and it fails with a timeout when `SKIP LOCKED` is removed.
 
-الاسم ينتهي بـ `IT` فلا يلتقطه `mvn test`؛ يشغّله failsafe في `mvn verify`
-وحده. اختبار وحدة يفشل على جهاز لم يشغّل الاستاك تُتجاهَل نتيجته سريعًا،
-وتلك أسرع طريقة لموت مجموعة اختبارات.
+The name ends with `IT` so `mvn test` does not pick it up; failsafe runs it only in
+`mvn verify`. A unit test that fails on a machine that hasn't started the stack gets its
+result ignored quickly — and that is the fastest way for a test suite to die.
 
-**ما يغطيه اختبار الدخان:** الصحة · الكتالوج والأقسام · صفحة المنتج المجمّعة ·
-البحث العربي والإنجليزي والإكمال التلقائي · التوصيات · المخزون · الدخول ورفض
-كلمة المرور الخاطئة · السلة والمجموع المحسوب على الخادم · **الـ Saga كاملة**
-(`PENDING → AWAITING_PAYMENT → CONFIRMED` خلال ثوانٍ) · التسعير من مصدره · منع
-الطلب المكرر · حجب المسارات الداخلية والإدارية عند الحافة.
+**What the smoke test covers:** health · catalog and categories · assembled product page ·
+Arabic and English search and autocomplete · recommendations · inventory · login and wrong-password
+rejection · cart and server-computed total · **the full Saga**
+(`PENDING → AWAITING_PAYMENT → CONFIRMED` within seconds) · pricing from its source · duplicate
+order prevention · blocking internal and admin routes at the edge.
 
 ---
 
-## 7. النشر على Google Cloud
+## 7. Deployment to Google Cloud
 
 ```bash
 make tf-init
@@ -528,68 +519,68 @@ make kubeconfig
 make deploy-gke
 ```
 
-الدليل خطوة بخطوة في [docs/06-deployment-gke.md](docs/06-deployment-gke.md).
+The step-by-step guide is in [docs/06-deployment-gke.md](docs/06-deployment-gke.md).
 
 ---
 
-## 8. التوثيق
+## 8. Documentation
 
-| المستند | المحتوى |
+| Document | Contents |
 |---|---|
-| [01-architecture.md](docs/01-architecture.md) | المعمارية، المخططات، تدفّق الطلب، الـ Saga |
-| [02-gcp-services.md](docs/02-gcp-services.md) | كل خدمة GCP مستخدمة ولماذا — والبدائل التي رُفضت |
-| [03-data-model.md](docs/03-data-model.md) | نماذج البيانات SQL/NoSQL وأحداث Kafka |
-| [04-scalability.md](docs/04-scalability.md) | التوسّع، موازنة الحمل، الكاش، الصمود |
-| [05-local-development.md](docs/05-local-development.md) | دليل التطوير المحلي |
-| [06-deployment-gke.md](docs/06-deployment-gke.md) | النشر على GKE خطوة بخطوة |
-| [07-security.md](docs/07-security.md) | الأمان والامتثال |
-| [08-admin-dashboard.md](docs/08-admin-dashboard.md) | لوحة التحكم: الشاشات والصلاحيات وقواعد الخادم |
-| [09-production-readiness.md](docs/09-production-readiness.md) | **ما هو جاهز وما ليس كذلك** — وما يجب إغلاقه قبل أول عميل |
+| [01-architecture.md](docs/01-architecture.md) | Architecture, diagrams, order flow, the Saga |
+| [02-gcp-services.md](docs/02-gcp-services.md) | Every GCP service used and why — and the alternatives rejected |
+| [03-data-model.md](docs/03-data-model.md) | SQL/NoSQL data models and Kafka events |
+| [04-scalability.md](docs/04-scalability.md) | Scaling, load balancing, caching, resilience |
+| [05-local-development.md](docs/05-local-development.md) | Local development guide |
+| [06-deployment-gke.md](docs/06-deployment-gke.md) | Deploying to GKE step by step |
+| [07-security.md](docs/07-security.md) | Security and compliance |
+| [08-admin-dashboard.md](docs/08-admin-dashboard.md) | Admin dashboard: screens, permissions, and server rules |
+| [09-production-readiness.md](docs/09-production-readiness.md) | **What is ready and what is not** — and what must be closed before the first customer |
 
-### قرارات المعمارية (ADRs)
+### Architecture decisions (ADRs)
 
-| # | القرار | الخلاصة |
+| # | Decision | Summary |
 |---|---|---|
-| [0001](docs/adr/0001-microservices-boundaries.md) | حدود الخدمات | التقسيم حسب حدود السياق لا الطبقات التقنية |
-| [0002](docs/adr/0002-saga-over-2pc.md) | Saga بدل 2PC | لا معاملات موزّعة — تنسيق مركزي مع تعويض |
-| [0003](docs/adr/0003-polyglot-persistence.md) | تعدّد مخازن البيانات | المخزن يتبع شكل البيانات ومتطلبات الاتساق |
-| [0004](docs/adr/0004-bff-gateway.md) | بوابة BFF | رحلة شبكة واحدة بدل أربع، وتدهور متدرّج مركزي |
-| [0005](docs/adr/0005-gke-over-alternatives.md) | GKE بدل Cloud Run | أحمال طويلة العمر + قابلية نقل — مع الاعتراف بكلفة التعقيد |
+| [0001](docs/adr/0001-microservices-boundaries.md) | Service boundaries | Split by context boundaries, not technical layers |
+| [0002](docs/adr/0002-saga-over-2pc.md) | Saga instead of 2PC | No distributed transactions — central coordination with compensation |
+| [0003](docs/adr/0003-polyglot-persistence.md) | Polyglot persistence | The store follows the data shape and consistency requirements |
+| [0004](docs/adr/0004-bff-gateway.md) | BFF gateway | One network round trip instead of four, and centralized graceful degradation |
+| [0005](docs/adr/0005-gke-over-alternatives.md) | GKE instead of Cloud Run | Long-lived workloads + portability — while acknowledging the complexity cost |
 
 ---
 
-## 9. الهوية البصرية
+## 9. Visual identity
 
-**«Petrol & Saffron»** — مشتقّة من عالم السوق نفسه لا من لوحة عامة: أزرق البترول
-من قيشاني الخزف الإسلامي، الزعفران من سوق العطارة، والرمّاني من ثمرة الرمّان.
+**"Petrol & Saffron"** — derived from the market itself rather than a generic palette: petroleum blue
+from Islamic ceramic glaze, saffron from the spice market, and pomegranate from the fruit.
 
-| الدور | القيمة | الاستخدام |
+| Role | Value | Usage |
 |---|---|---|
-| العلامة | `#0C4A54` | الهيدر والفوتر والأسطح البنيوية — نص أبيض بتباين 11:1 |
-| الفعل | `#F5A524` | زر أساسي واحد لكل شاشة، الشارات، حلقة التركيز |
-| التخفيض | `#D81E5B` | السعر المشطوب، المفضّلة، الإلحاح |
-| التوفير | `#0E9F6E` | نسبة الخصم، التوفّر، التقييم |
-| الحبر | `#10242B` | النص — بميل بترولي يتناغم مع العلامة |
+| Brand | `#0C4A54` | Header, footer, structural surfaces — white text at 11:1 contrast |
+| Action | `#F5A524` | One primary button per screen, badges, focus ring |
+| Discount | `#D81E5B` | Strikethrough price, wishlist, urgency |
+| Savings | `#0E9F6E` | Discount percentage, availability, rating |
+| Ink | `#10242B` | Text — with a petrol tint that harmonizes with the brand |
 
-القاعدة الحاكمة هي ما يمنع الصفحة من التحوّل لكرنفال: **البترولي يملك الكروم،
-والزعفران يملك الفعل، والبقية دلالية بحتة.** لا لون للتزيين — إن لم يحمل معنى
-فالرمادي أصحّ.
+The governing rule that keeps the page from turning into a carnival: **petrol owns the chrome,
+saffron owns action, and the rest is purely semantic.** No decorative color — if it carries no
+meaning, gray is more correct.
 
-**الخطوط:** `Cairo` للعربي وكل نص الواجهة، و`Bricolage Grotesque` للّاتيني —
-الشعار والأرقام. التقسيم بالدور لا بالمزاج.
+**Fonts:** `Cairo` for Arabic and all UI text, and `Bricolage Grotesque` for Latin —
+the logo and numerals. Division by role, not by mood.
 
-**الشعار:** ختم مربّع بزوايا دائرية وعلامة صح ذراعها الطويل يخرج من حدود الختم
-إلى أعلى — ✓ و↑ في شكل واحد: Choice و Top. وهو العنصر الوحيد في الواجهة المسموح
-له بكسر حاويته.
+**Logo:** a square stamp with rounded corners and a checkmark whose long arm extends beyond the
+stamp's boundary upward — ✓ and ↑ in one form: Choice and Top. It is the only element in the UI
+allowed to break its container.
 
 ---
 
-## 10. هيكل المستودع
+## 10. Repository structure
 
 ```
 .
-├── frontend/web/                  Next.js 15 · واجهة المتجر ولوحة التحكم
-├── services/                      عشر خدمات
+├── frontend/web/                  Next.js 15 · storefront and admin dashboard
+├── services/                      ten services
 │   ├── api-gateway/               Node · Fastify · BFF
 │   ├── identity-service/          Java · Spring Boot
 │   ├── catalog-service/           Java · Spring Boot
@@ -601,15 +592,15 @@ make deploy-gke
 │   ├── search-service/            Python · FastAPI
 │   └── recommendation-service/    Python · FastAPI
 ├── infra/
-│   ├── terraform/                 بنية Google Cloud ككود
+│   ├── terraform/                 Google Cloud infrastructure as code
 │   └── k8s/                       Kustomize: base + overlays (dev/prod)
-├── deploy/docker-compose.yml      بيئة محلية كاملة
-├── scripts/                       بذر · اختبار دخان · اختبار اللوحة
-└── docs/                          التوثيق المعماري و الـ ADRs
+├── deploy/docker-compose.yml      complete local environment
+├── scripts/                       seed · smoke test · dashboard test
+└── docs/                          architecture documentation and ADRs
 ```
 
 ---
 
-## 11. الترخيص
+## 11. License
 
 [MIT](LICENSE).
